@@ -1,0 +1,283 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import os
+test_home = tempfile.TemporaryDirectory()
+os.environ['FLOP_HOME'] = test_home.name
+Path(test_home.name,'config.json').write_text(json.dumps(dict(
+    address='5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM',
+    project='demo',disk=test_home.name,name='Demo')))
+import bot,monitor,ui,versions,config
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base=Path(tmp.name)
+        self.now=1797161000
+        self.sent=[]
+        self.logs=''
+        self.http='da_http read 200 200'
+        (self.base/'http.enabled').touch()
+        self.down=False
+        self.rpc_failure=False
+        self.images=versions.recommended({'node':versions.APPROVED_NODE,'daValidator':'demo:v1'})
+        self.snap=dict(active=True,jailed=False,qualified=True,stake=str(1320000*10**18),
+                       minimum=str(1200000*10**18),sponsored=str(1320000*10**18),session=455,
+                       block=101,version='test',sync=False,peers=10,reference=dict(height=101,common=101,match=True),
+                       daAudit=dict(issued="0",passed="0",missed="0",enacted="0",score="0",bytes="1",sanctions=0,blacklisted=False),committeeSize=100,member=False,vouchers=[],validatorCount=241)
+        for k,v in dict(base=self.base,cfg=self.base/'telegram.json',run=self.fake,notify=lambda x:self.sent.append(x) is None,
+                        latest=lambda:self.images,check_releases=lambda:'').items():
+            ctx=patch.object(monitor,k,v)
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def fake(self,*args):
+        if args[0]==monitor.binary:
+            if self.rpc_failure: raise TimeoutError
+            return json.dumps(dict(self.snap,timestamp=self.now))
+        if args[1]=='port': return '127.0.0.1:12345'
+        if args[1]=='logs': return self.logs if args[-1]==monitor.da else self.http if args[-1].endswith('ingress-1') else ''
+        if 'StartedAt' in args[3]: return '2026-12-12T00:00:00Z'
+        if 'Running' in args[3]: return 'false true' if self.down else 'true true'
+        return '\n'.join(self.images.values())
+
+    def poll(self):
+        self.snap['block']+=1
+        (self.base/'statistics.json').write_text(json.dumps({'end':self.now}))
+        with patch('monitor.time.time',return_value=self.now),patch('builtins.print'):
+            monitor.main()
+        return json.loads((self.base/'state.json').read_text())
+
+    def test_all_buttons_and_languages(self):
+        state=self.poll()
+        stats=sample_report()
+        for lang in range(3):
+            keys=[b for row in ui.keyboard(lang)['inline_keyboard'] for b in row]
+            self.assertEqual(len(keys),17)
+            for button in keys:
+                key=button['callback_data']
+                update={'callback_query':{'from':{'id':5},'message':{'chat':{'id':5}},'data':key}}
+                self.assertEqual(bot.action(update,5),key)
+                self.assertIsNone(bot.action(update,9))
+                self.assertIn(button['text'],ui.render(key,lang,state,stats))
+                self.assertLess(len(ui.render(key,lang,state,stats)),4096)
+            self.assertIn('FLOP',ui.daily(state,stats,lang))
+
+    def test_down_and_recovery(self):
+        self.down=True
+        self.assertIn('containers',self.poll()['alerts'])
+        self.down=False
+        self.assertNotIn('containers',self.poll()['alerts'])
+        self.assertEqual(len(self.sent),2)
+
+    def test_rpc_keeps_unknown(self):
+        self.snap['active']=False
+        self.poll()
+        self.rpc_failure=True
+        self.assertEqual(set(self.poll()['alerts']),{'active','rpc'})
+        self.rpc_failure=False
+        self.snap['active']=True
+        self.assertFalse(self.poll()['alerts'])
+
+    def test_public_rpc(self):
+        self.snap['reference']['match']=False
+        self.assertIn('fork',self.poll()['alerts'])
+        self.snap['reference']=None
+        self.assertEqual(set(self.poll()['alerts']),{'fork','reference'})
+        self.snap['reference']=dict(height=105,common=104,match=True)
+        self.assertFalse(self.poll()['alerts'])
+
+    def test_no_peers(self):
+        self.snap['peers']=0
+        s=self.poll()
+        self.assertIn('sync',s['issues'])
+        self.assertNotIn('Синхронизация · ✅',ui.render('sync',0,s))
+
+    def test_da_dedup(self):
+        self.logs='list_blob_commitments failed Response is too big'
+        self.poll()
+        self.logs='list_blob_commitments failed send RPC'
+        self.poll()
+        self.assertEqual(len(self.sent),1)
+        self.logs=''
+        self.now+=1801
+        self.assertNotIn('da',self.poll()['alerts'])
+        self.assertIn('Success unverified',self.sent[-1])
+
+    def test_da_log_time(self):
+        from datetime import datetime,timezone
+        stamp=datetime.fromtimestamp(self.now-810,timezone.utc).isoformat()
+        self.logs=f'{stamp} list_blob_commitments failed Response is too big\n{stamp} list_blob_commitments failed send RPC'
+        state=self.poll()
+        self.assertEqual(state['da_failure'],self.now-810)
+        self.assertEqual(state['da_reason'],'RPC')
+        self.now+=60
+        self.poll()
+        self.logs=''
+        self.now+=929
+        self.assertIn('da',self.poll()['alerts'])
+        self.now+=1
+        self.assertNotIn('da',self.poll()['alerts'])
+        self.assertEqual(len(self.sent),2)
+
+    def test_dashboard_no_data(self):
+        with patch.object(bot,'base',self.base):
+            for raw in (None,'{','[]','{"end": 1}'):
+                if raw:
+                    for f in ('state.json','statistics.json'):
+                        (self.base/f).write_text(raw)
+                for lang in range(3):
+                    for key in ui.labels:
+                        self.assertTrue(bot.dashboard(key,lang))
+
+    def test_rejected_reply_does_not_block_queue(self):
+        from urllib.error import HTTPError
+        from types import SimpleNamespace
+        fake=SimpleNamespace(read_text=lambda:'{"chat":5}')
+        def send(b,method,**data):
+            if method=='getUpdates':
+                if data['offset']: raise KeyboardInterrupt
+                return [dict(update_id=i,message={'chat':{'id':5},'from':{'id':5},'text':'/status'}) for i in (1,2)]
+            if not self.sent:
+                self.sent.append('rejected')
+                raise HTTPError('',400,'bad request',{},None)
+            self.sent.append('sent')
+        with patch.object(bot,'cfg',fake),patch.object(bot,'prefs',self.base/'prefs'),patch.object(bot,'telegram',send),patch('builtins.print'):
+            with self.assertRaises(KeyboardInterrupt):
+                bot.main()
+            self.assertEqual(self.sent,['rejected','sent'])
+            self.assertEqual(json.loads(bot.prefs.read_text())['offset'],3)
+
+    def test_http_breakdown(self):
+        import da_http
+        rows=['da_http read 200 200','da_http read 404 404','da_http read 429 -',
+              'da_http read 429 429','da_http write 502 502','da_http write 200 200',
+              'other untrusted da_http read 429 429','da_http other 404 -']
+        sample=da_http.aggregate('\n'.join(rows),self.now)
+        self.assertEqual(sample['read'],dict(total=4,ok=1,missing=1,limited=2,upstream=1,errors=0))
+        self.assertEqual(sample['write']['errors'],1)
+        for lang in range(3):
+            self.assertIn('50.00%',da_http.summary(sample,lang))
+        with self.assertRaises(ValueError):
+            da_http.aggregate('da_http read 200 200\n'*50000,self.now)
+
+    def test_rate_threshold_and_recovery(self):
+        self.http='da_http read 429 429\n'*4
+        self.assertFalse(self.poll()['alerts'])
+        self.http='da_http read 429 429\n'*5+'da_http read 200 200\n'*95
+        self.assertIn('da_rate',self.poll()['alerts'])
+        self.poll()
+        self.assertEqual(len(self.sent),1)
+        self.http='da_http write 200 200'
+        self.assertIn('da_rate',self.poll()['alerts'])
+        self.http='da_http read 200 200'
+        self.assertFalse(self.poll()['alerts'])
+        self.assertEqual(len(self.sent),2)
+
+    def test_da_logs_missing(self):
+        self.http='da_http write 503 503\n'*6
+        self.assertIn('da_server',self.poll()['alerts'])
+        self.http=''
+        self.assertEqual(set(self.poll()['alerts']),{'da_server','da_no_http'})
+        with patch('da_http.aggregate',side_effect=ValueError):
+            self.assertEqual(set(self.poll()['alerts']),{'da_server','da_no_http','da_logs'})
+        self.http='da_http write 200 200'
+        self.assertFalse(self.poll()['alerts'])
+
+    def test_sanctions_not_inferred_from_429(self):
+        self.http='da_http read 429 429\n'*12
+        self.assertEqual(set(self.poll()['alerts']),{'da_rate'})
+        self.snap['daAudit']['sanctions']=1
+        self.assertIn('sanctions',self.poll()['alerts'])
+        self.snap['daAudit']=None
+        self.assertEqual(set(self.poll()['alerts']),{'da_rate','da_audit','sanctions'})
+        self.snap['daAudit']=dict(sanctions=0,blacklisted=False)
+        self.assertEqual(set(self.poll()['alerts']),{'da_rate'})
+
+    def test_optional_log_disabled(self):
+        (self.base/'http.enabled').unlink()
+        self.http=''
+        result=self.poll()
+        self.assertNotIn('da_http',result)
+        self.assertFalse(result['alerts'])
+
+    def test_release(self):
+        self.assertEqual(versions.recommended({'node':'x:v0.1.673@sha256:x'})['node'],versions.APPROVED_NODE)
+        newer={'node':'x:v0.1.714@sha256:x'}
+        self.assertEqual(versions.recommended(newer),newer)
+        self.assertNotIn('version',self.poll()['issues'])
+
+    def test_telegram_retry(self):
+        self.down=True
+        with patch('monitor.notify',return_value=False):
+            self.assertFalse(self.poll()['alerts'])
+        self.assertIn('containers',self.poll()['alerts'])
+
+    def test_stale(self):
+        self.assertIn('sync',monitor.evaluate(dict(self.snap,timestamp=self.now-181),self.now))
+        self.snap['reference']['height']=500
+        self.assertIn('lag',self.poll()['issues'])
+
+    def test_stake(self):
+        self.snap.update(sponsored='0',stake='1',jailed=True)
+        self.assertEqual(set(self.poll()['issues']),{'stake','active'})
+
+    def test_report_once(self):
+        self.now=1797141600
+        self.assertEqual(__import__('time').gmtime(self.now+10800).tm_hour,9)
+        self.poll()
+        self.assertFalse(self.sent)
+        (self.base/'daily.enabled').touch()
+        with patch('ui.daily',return_value='report'):
+            self.poll()
+            self.poll()
+        self.assertEqual(self.sent,['report'])
+
+    def test_address(self):
+        self.assertTrue(config.ACCOUNT.endswith('00'*32))
+        with self.assertRaises(ValueError):
+            config.storage_key(config.ADDRESS[:-1]+'A')
+
+    def test_sponsored_optional(self):
+        self.snap.update(sponsored='0')
+        self.assertNotIn('stake',self.poll()['issues'])
+        with patch('monitor.minimum',1):
+            self.assertIn('stake',self.poll()['issues'])
+
+    def test_archived_amounts(self):
+        sample_report(self)
+
+def sample_report(check=None):
+        import history,sqlite3
+        db=sqlite3.connect(':memory:')
+        db.executescript('''
+            CREATE TABLE blocks(height INTEGER PRIMARY KEY,hash TEXT,slot INTEGER,kind INTEGER,author INTEGER,balance TEXT);
+            INSERT INTO blocks VALUES(1,'a',0,1,0,'0'),(2,'b',86400,2,0,'11');
+            CREATE TABLE epochs(start INTEGER PRIMARY KEY,duration INTEGER,seed TEXT,roster TEXT);
+            CREATE TABLE income(hash TEXT PRIMARY KEY,amounts TEXT);
+        ''')
+        db.execute('INSERT INTO income VALUES(?,?)',('b',json.dumps({'deposit':'11'})))
+        db.executemany('INSERT INTO epochs VALUES(?,?,?,?)',[(i,3600,'0x'+'00'*32,json.dumps([config.ADDRESS])) for i in range(0,86401,3600)])
+        db.commit()
+        self=check
+        stats=history.report(db)
+        if check is None: return stats
+        self.assertIsNotNone(stats['secondary'])
+        self.assertEqual(stats['amounts']['other'],'0')
+        self.assertGreater(stats['blocks']['24'],0)
+        with db:
+            db.execute("UPDATE income SET amounts=? WHERE hash=(SELECT hash FROM income JOIN blocks USING(hash) ORDER BY height DESC LIMIT 1)",(json.dumps({'in':'20','out':'5','paid':'2','consensus':'11','inference':'9'}),))
+            test=history.report(db)
+            db.rollback()
+        self.assertEqual(test['amounts']['in'],'20')
+        self.assertEqual(test['amounts']['inference'],'9')
+        self.assertEqual(test['amounts']['consensus'],'11')
+        self.assertEqual(test['amounts']['out'],'5')
+        self.assertEqual(test['amounts']['paid'],'2')
+        self.assertEqual(history.report(db),stats)
+
+if __name__=='__main__':
+    unittest.main()

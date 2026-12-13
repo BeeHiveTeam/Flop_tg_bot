@@ -1,0 +1,208 @@
+import da_http
+from config import name as operator_name, disk, home
+import shutil
+import time
+from decimal import Decimal
+
+labels={
+ 'status':'📟 Статус|📟 Status|📟 Status',
+ 'validator':'🏛 Валидатор|🏛 Validator|🏛 Validator',
+ 'sync':'🔄 Синхронизация|🔄 Sync|🔄 Sync',
+ 'peers':'🌐 Пиры|🌐 Peers|🌐 Peers',
+ 'blocks':'🧱 Блоки|🧱 Blocks|🧱 Blöcke',
+ 'efficiency':'📊 Эффективность|📊 Performance|📊 Leistung',
+ 'rewards':'💰 Награды|💰 Rewards|💰 Erträge',
+ 'stake':'💎 Делегации|💎 Delegations|💎 Delegationen',
+ 'vouchers':'🎟 Ваучеры|🎟 Vouchers|🎟 Gutscheine',
+ 'committee':'👥 Комитет|👥 Committee|👥 Ausschuss',
+ 'version':'🧩 Версии|🧩 Versions|🧩 Versionen',
+ 'disk':'💾 Диск|💾 Disk|💾 Speicher',
+ 'da':'🛡 DA|🛡 DA|🛡 DA',
+ 'errors':'⚠️ Ошибки|⚠️ Alerts|⚠️ Meldungen',
+ 'stats':'📈 Статистика|📈 Statistics|📈 Statistik',
+ 'help':'❓ Помощь|❓ Help|❓ Hilfe',
+ 'lang':'🌍 Русский → English|🌍 English → Deutsch|🌍 Deutsch → Русский'}
+alerts={
+ 'da_rate':'DA · ≥5% HTTP 429 за 5 мин|DA · ≥5% HTTP 429 in 5 min|DA · ≥5% HTTP 429 in 5 Min.',
+ 'da_server':'DA · ≥5% HTTP 5xx за 5 мин|DA · ≥5% HTTP 5xx in 5 min|DA · ≥5% HTTP 5xx in 5 Min.',
+ 'da_no_http':'Нет записей HTTP DA за 5 мин|No DA HTTP records for 5 min|Keine DA-HTTP-Einträge seit 5 Min.',
+ 'da_logs':'Нет данных журнала DA HTTP|DA HTTP log unavailable|DA-HTTP-Protokoll fehlt',
+ 'da_audit':'Нет данных об аудитах DA|DA audit data unavailable|DA-Auditdaten fehlen',
+ 'sanctions':'Проверьте историю штрафов и чёрный список валидатора|Check validator slash history and blacklist|Strafen und Sperrliste prüfen',
+ 'active':'Валидатор вне набора или наказан|Inactive or jailed|Inaktiv oder gesperrt',
+ 'stake':'Снижение залога или стейка|Backing or stake low|Deckung oder Stake zu niedrig',
+ 'sync':'Проверьте пиры и финализацию|Check peers and finality|Peers und Finalität prüfen',
+ 'rpc':'Локальный RPC недоступен|Local RPC unavailable|Lokaler RPC nicht erreichbar',
+ 'reference':'Публичный RPC недоступен|Public RPC unavailable|Öffentlicher RPC nicht erreichbar',
+ 'fork':'Разные хеши блока|Block hash mismatch|Blockhash weicht ab',
+ 'lag':'Разница высот более 30|Height gap over 30|Höhendifferenz über 30',
+ 'fees':'Нет допуска к комиссиям|Fee eligibility lost|Keine Gebührenberechtigung',
+ 'da':'Ошибка чтения списка DA|DA list read error|DA-Lesefehler',
+ 'da_upload':'DA пропустил проверку или отклонил загрузку|DA check skipped or upload refused|DA-Prüfung übersprungen oder Upload abgelehnt',
+ 'containers':'DA или nginx остановлен|DA or nginx stopped|DA oder nginx gestoppt',
+ 'docker':'Ошибка опроса Docker|Docker check failed|Docker-Prüfung fehlgeschlagen',
+ 'blocks':'Час без предложений|No proposals for one hour|Eine Stunde ohne Vorschlag',
+ 'canonical':'15 предложений подряд вне цепочки|15 consecutive proposals excluded|15 Vorschläge in Folge verworfen',
+ 'images':'Образы не определены|Images unknown|Images unbekannt',
+ 'version':'Сверьте версии · /version|Check versions · /version|Versionen prüfen · /version',
+ 'github':'GitHub недоступен|GitHub unavailable|GitHub nicht erreichbar',
+ 'release':'Обновление обсуждения DA · https://github.com/flop-labs/network/issues/2399|DA update · https://github.com/flop-labs/network/issues/2399|DA-Update · https://github.com/flop-labs/network/issues/2399',
+ 'hashes':'Сбой сверки блоков|Block verification failed|Blockprüfung fehlgeschlagen',
+ 'history':'Статистика устарела или недоступна|Statistics stale or unavailable|Statistik veraltet oder fehlt'}
+
+def alert_text(key,lang,recovered=False):
+    if recovered and key=='da':
+        return ['ℹ️ 30 мин без новых ошибок списка DA. Успех чтения не подтверждён.',
+                'ℹ️ No DA list errors for 30 min. Success unverified.',
+                'ℹ️ 30 Min. ohne DA-Listenfehler. Erfolg unbestätigt.'][lang]
+    prefix=['✅ Снято · ','✅ Cleared · ','✅ Erledigt · '][lang] if recovered else ''
+    return prefix+(alerts[key].split('|')[lang] if key in alerts else key)
+
+def keyboard(lang):
+    keys=list(labels)
+    return {'inline_keyboard':[[dict(text=labels[k].split('|')[lang],callback_data=k)
+        for k in keys[i:i+2]] for i in range(0,len(keys),2)]}
+
+def amount(value):
+    return f'{Decimal(value)/10**18:,.4f} FLOP'
+
+def date(ts):
+    return time.strftime('%d.%m %H:%M MSK',time.gmtime(ts+10800))
+
+def tag(ref):
+    return ref.split('@')[0].split(':')[-1] if ref else '?'
+
+def render(key,lang,state,stats=None):
+    def tr(text):
+        return text.split('|')[lang]
+    s=state.get('snapshot',{})
+    issues=state.get('issues',{})
+    now=time.time()
+    stale=not s or now-state.get('last_ok',0)>300 or 'rpc' in issues or now-s.get('timestamp',0)>180
+    lines=[operator_name+' · FLOP Testnet',tr(labels[key])]
+    def add(label,value):
+        lines.append(tr(label)+' · '+str(value))
+    if 'validatorCount' not in s:
+        s={}
+        stale=True
+    if stale:
+        lines.append(tr('⚠️ Снимок устарел|⚠️ Stale snapshot|⚠️ Veraltete Daten'))
+    if key in ('status','validator','sync','peers') and s:
+        if key in ('validator','status'):
+            add('Активный набор|Active set|Aktive Gruppe',f"{'✅' if s['active'] and not stale else '❔' if stale else '❌'} · {s['validatorCount']}")
+            add('Сессия|Session|Sitzung',s['session'])
+            add('Jailed|Jailed|Gesperrt',tr('Да|Yes|Ja') if s['jailed'] else tr('Нет|No|Nein'))
+        if key!='validator':
+            add('Финализирован|Finalized|Finalisiert',f"#{s['block']:,}")
+            add('Пиры|Peers|Peers',s['peers'])
+            if key=='peers':
+                add('Упоминания банов в логе за 4 мин|Ban log entries in 4 min|Sperrmeldungen in 4 Min.',state.get('bans','—'))
+            ref=s.get('reference')
+            if ref:
+                add('Публичный RPC|Public RPC|Öffentlicher RPC',f"#{ref['height']:,}")
+                add('Хеш|Hash|Hash',f"#{ref['common']} "+('✅' if ref['match'] else '❌'))
+            bad=stale or s['sync'] or not s['peers'] or not ref or not ref['match'] or {'sync','reference','lag','fork'} & issues.keys()
+            add('Синхронизация|Sync|Sync','⚠️' if bad else '✅')
+    if key in ('status','errors','da'):
+        for code in issues:
+            if key!='da' or code in ('da','containers','da_upload','docker','sanctions','da_rate','da_server','da_no_http','da_logs','da_audit'):
+                lines.append('⚠️ '+alert_text(code,lang))
+        if key=='errors' and not issues and not stale:
+            lines.append(tr('Нет предупреждений|No alerts|Keine Warnungen'))
+        if key=='da':
+            lines.append('DA · '+tag(state.get('installed',{}).get('daValidator')))
+            if state.get('da_failure'):
+                add('Последнее обнаружение|Last detected|Zuletzt erkannt',date(state['da_failure']))
+            lines.append(state.get('da_reason') or tr('Нет подтверждения чтения|Read unverified|Lesen unbestätigt'))
+            sample=state.get('da_http')
+            if sample and ('da_logs' in issues or now-sample['end']>300):
+                lines.append(tr('⚠️ Старый замер HTTP|⚠️ Stale HTTP sample|⚠️ Alte HTTP-Daten'))
+            if state.get('http_enabled'):
+                lines.append(da_http.summary(sample,lang))
+            if sample:
+                add('Замер|Sample|Messung',date(sample['end']))
+            audit=s.get('daAudit')
+            if audit:
+                add('Аудиты всей сети: выдано / пройдено / пропущено|Network audits: issued / passed / missed|Netzweite Audits: erteilt / bestanden / verpasst',
+                    ' / '.join(audit[k] for k in ['issued','passed','missed']))
+                add('Штрафы DA по сети|Network DA slashes|DA-Strafen im Netz',audit['enacted'])
+                add('записей о штрафах|slash records|Strafeinträge',audit['sanctions'])
+                add('Чёрный список / Jail|Blacklist / jail|Sperrliste / Jail',' / '.join(tr('Да|Yes|Ja') if b else tr('Нет|No|Nein') for b in (audit['blacklisted'],s['jailed'])))
+                add('Назначено DA|Assigned DA|DA-Zuweisung',f"{int(audit['bytes'])/1e9:.2f} GB")
+                add('Performance Score|Performance score|Leistungswert',audit['score'])
+    elif key=='stake' and s:
+        for field,label in [('stake','Стейк|Stake|Stake'),('sponsored','Спонсорский|Sponsored|Gesponsert'),('minimum','Минимум|Minimum|Minimum')]:
+            add(label,amount(s[field]))
+    elif key=='committee' and s:
+        add('Комитет Aleph|Aleph committee|Aleph-Ausschuss',s['committeeSize'])
+        add('Участие|Member|Mitglied',tr('Да|Yes|Ja') if s['member'] else tr('Нет|No|Nein'))
+        add('Активных валидаторов|Active validators|Aktive Validatoren',s['validatorCount'])
+    elif key=='vouchers' and s:
+        lines.append(tr('Единицы сети|Raw units|Basiseinheiten'))
+        for item in s['vouchers']:
+            lines.append(item['source']+' · '+item['units'])
+        if not s['vouchers']:
+            lines.append('—')
+    elif key=='version':
+        lines.append(tr('Установлено / рекомендовано|Installed / recommended|Installiert / empfohlen'))
+        for name,title in [('node','Validator'),('daValidator','DA')]:
+            local=state.get('installed',{}).get(name)
+            release=state.get('latest',{}).get(name)
+            fresh=now-state.get('installed_at',0)<300 and now-state.get('release_check',0)<22000 and 'github' not in issues
+            icon=('✅' if local==release else '⚠️') if fresh and local and release else '❔'
+            lines.append(f'{icon} {title} · {tag(local)} / {tag(release)}')
+        lines.append('RPC · '+s.get('version','?'))
+        if state.get('release_check'):
+            lines.append('GitHub · '+date(state['release_check']))
+    elif key=='disk':
+        d=shutil.disk_usage(disk)
+        lines.append(f'{disk} · {d.used/d.total:.1%}')
+        add('Свободно|Free|Frei',f'{d.free/2**30:.1f} GiB')
+    elif key=='help':
+        lines.append(tr('Проверки каждые 2 мин, релизы каждые 6 ч.|Checks every 2 min, releases every 6 h.|Prüfung alle 2 Min., Releases alle 6 Std.'))
+        if (home/'daily.enabled').exists():
+            lines.append(tr('Отчёт в 09:00 МСК|Report at 09:00 MSK|Bericht um 09:00 MSK'))
+        lines.append('/start · /version · /blocks · /rewards · /lang')
+    if key in ('blocks','stats','efficiency','rewards'):
+        if not stats or now-stats['end']>600:
+            lines.append('⚠️ '+alert_text('history',lang))
+        if not stats:
+            return '\n'.join(lines)
+        lines.append(date(stats['start'])+' → '+date(stats['end']))
+        if key=='rewards':
+            add('Свободно|Available|Verfügbar',amount(stats['balance']))
+            values=stats['amounts']
+            for field,label in [('fees','За блоки|Block fees|Blockgebühren'),('consensus','Консенсус|Consensus|Konsens'),('inference','Получено inference|Inference claimed|Inference erhalten'),('in','Входящие|Received|Eingang'),('out','Исходящие|Sent|Ausgang'),('paid','Уплачено комиссий|Fees paid|Gezahlte Gebühren'),('other','Не классифицировано|Unclassified|Sonstige'),('delta','Изменение|Change|Änderung')]:
+                add(label,amount(values.get(field,0)))
+            if s:
+                add('Допуск inference|Inference eligibility|Inference-Berechtigung','✅' if s['qualified'] else '❌')
+        else:
+            add('Блоки 1 / 6 / 24 ч|Blocks 1 / 6 / 24 h|Blöcke 1 / 6 / 24 Std.', ' / '.join(str(stats['blocks'][str(h)]) for h in (1,6,24)))
+            if key in ('blocks','efficiency'):
+                lines.append(tr('В цепочке / проверено по журналу|Included / observed in logs|Bestätigt / im Log geprüft'))
+                for hours in (1,6,24):
+                    records=[r for r in state.get('proposals',{}).values() if now-r['seen']<=hours*3600 and 'canonical' in r]
+                    count=sum(r['canonical'] for r in records)
+                    lines.append(f'{hours}h · {count}/{len(records)}'+(f' · {count/len(records):.1%}' if records else ''))
+                if state.get('observing_since',0)>now-86400:
+                    add('Журнал с|Logs since|Logs seit',date(state['observing_since']))
+            if key=='efficiency':
+                slots=stats['secondary']
+                if slots is not None:
+                    add('Вторичные слоты BABE|BABE secondary slots|Sekundäre BABE-Slots',sum(slots.values()))
+                    add('В цепочке|Canonical|Bestätigt',slots.get('secondary',0))
+                    add('Заняты первичным блоком|Primary took priority|Primärer Block',slots.get('primary',0))
+                    add('Без блока в цепочке|Empty in chain|Ohne Block',slots.get('empty',0))
+                else:
+                    lines.append('BABE · ❔')
+            if key=='stats':
+                add('Всего блоков|Network blocks|Netzwerkblöcke',stats['network'])
+                add('Медиана|Median|Median',stats['median'])
+                add('Место по блокам|Block rank|Blockrang',f"{stats['rank']} / {stats['operators']}")
+        return '\n'.join(lines)
+    if state.get('last_ok'):
+        lines.append('🕒 '+date(state['last_ok']))
+    return '\n'.join(lines)
+
+def daily(state,stats,lang):
+    return render('stats',lang,state,stats)+'\n\n'+render('rewards',lang,state,stats)
