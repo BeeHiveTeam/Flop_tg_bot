@@ -35,23 +35,48 @@ async function snapshot(){
     }
     let reference=null
     const remote=new WsProvider('wss://testnet.flop.network',false)
+    let stage='connect', referenceFailure=null
+    // Node's native WebSocket emits a generic error for a rejected handshake.
+    const headers=require('node:diagnostics_channel').channel('undici:request:headers')
+    const onHeaders=({request,response})=>{
+      if(request.origin==='https://testnet.flop.network' && response.statusCode>=400)
+        referenceFailure='http_'+response.statusCode
+    }
     const compare=async()=>{
+      remote.on('error',error=>{
+        const status=/Unexpected server response: (\d{3})/.exec(error?.message || '')
+        referenceFailure ||= status ? 'http_'+status[1] : stage+'_socket'
+      })
       await remote.connect()
       await remote.isReady
+      stage='finalized_head'
       const tip=await remote.send('chain_getFinalizedHead',[])
-      const height=parseInt((await remote.send('chain_getHeader',[tip])).number,16)
+      if(!/^0x[0-9a-f]{64}$/.test(tip)) throw Error('Invalid finalized head')
+      stage='header'
+      const number=(await remote.send('chain_getHeader',[tip])).number
+      if(!/^0x[0-9a-f]+$/i.test(number)) throw Error('Invalid header')
+      const height=Number(number)
+      if(!Number.isSafeInteger(height)) throw Error('Invalid height')
       const common=Math.min(head.number.toNumber(),height)
+      stage='local_hash'
       const localHash=await api.rpc.chain.getBlockHash(common)
+      stage='public_hash'
       const publicHash=await remote.send('chain_getBlockHash',[common])
       if(!/^0x[0-9a-f]{64}$/.test(publicHash)) throw Error('Invalid reference')
       return {height,common,match:localHash.toHex()===publicHash}
     }
     let timer
     try {
+      headers.subscribe(onHeaders)
       reference=await Promise.race([compare(),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),8000)})])
-    } catch {reference=null}
-    finally {clearTimeout(timer); await remote.disconnect().catch(()=>{})}
-    console.log(JSON.stringify({reference,vouchers,daAudit,session:session.toNumber(),committeeSize:committee.length,
+      if(!reference) referenceFailure ||= stage+'_timeout'
+    } catch {referenceFailure ||= stage+'_error'}
+    finally {
+      headers.unsubscribe(onHeaders)
+      clearTimeout(timer)
+      await remote.disconnect().catch(()=>{})
+    }
+    console.log(JSON.stringify({reference,referenceFailure:reference ? null : referenceFailure,vouchers,daAudit,session:session.toNumber(),committeeSize:committee.length,
       member:committee.some(v=>v.eq(address)),validatorCount:validators.length,credits:credits.isSome?credits.unwrap().toString():'0',
       block:head.number.toNumber(),timestamp:stamp.toNumber()/1000,version:version.toString(),
       peers:health.peers.toNumber(),sync:health.isSyncing.isTrue,active:validators.some(v=>v.eq(address)),jailed:jailed.isSome,

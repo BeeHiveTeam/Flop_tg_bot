@@ -86,9 +86,81 @@ class Checks(unittest.TestCase):
         self.snap['reference']['match']=False
         self.assertIn('fork',self.poll()['alerts'])
         self.snap['reference']=None
-        self.assertEqual(set(self.poll()['alerts']),{'fork','reference'})
+        state=self.poll()
+        self.assertIn('reference',state['issues'])
+        self.assertEqual(set(state['alerts']),{'fork'})
         self.snap['reference']=dict(height=105,common=104,match=True)
         self.assertFalse(self.poll()['alerts'])
+
+    def probe(self, status):
+        self.now += 120
+        self.rpc_failure = status == 'local'
+        self.snap['reference'] = None if status == 'miss' else dict(
+            height=self.snap['block']+1, common=self.snap['block']+1, match=status != 'fork')
+        return self.poll()
+
+    def test_reference_short_blips_visible_without_notifications(self):
+        for _ in range(2):
+            self.assertIn('reference', self.probe('miss')['issues'])
+        self.assertNotIn('reference', self.probe('ok')['issues'])
+        self.assertFalse(self.sent)
+
+    def test_reference_persistent_failure_and_stable_recovery(self):
+        for _ in range(8):
+            self.probe('miss')
+        self.assertEqual(len(self.sent), 1)
+        for status in ['ok']*4 + ['miss'] + ['ok']*4:
+            self.assertIn('reference', self.probe(status)['alerts'])
+        self.assertNotIn('reference', self.probe('ok')['alerts'])
+        self.probe('ok')
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn('✅', self.sent[-1])
+
+    def test_reference_alternating_failures(self):
+        for _ in range(10):
+            self.probe('ok')
+            self.probe('miss')
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('5', self.sent[0])
+        self.assertIn('10', self.sent[0])
+
+    def test_reference_local_outage_and_gap(self):
+        self.probe('miss')
+        self.probe('miss')
+        self.now += 600
+        self.assertNotIn('reference', self.probe('miss')['alerts'])
+        self.assertIn('rpc', self.probe('local')['alerts'])
+        self.probe('miss')
+        self.assertNotIn('reference', self.probe('miss')['alerts'])
+        self.assertIn('reference', self.probe('miss')['alerts'])
+        for _ in range(4):
+            self.probe('ok')
+        self.assertEqual(set(self.probe('local')['alerts']), {'reference','rpc'})
+        self.assertIn('reference', self.probe('ok')['alerts'])
+        self.assertEqual(set(self.probe('fork')['alerts']), {'reference','fork'})
+
+    def test_reference_delivery_retry(self):
+        self.probe('miss')
+        self.probe('miss')
+        with patch('monitor.notify',return_value=False):
+            self.assertNotIn('reference',self.probe('miss')['alerts'])
+        self.assertIn('reference', self.probe('miss')['alerts'])
+        for _ in range(4):
+            self.probe('ok')
+        with patch('monitor.notify',return_value=False):
+            self.assertIn('reference', self.probe('ok')['alerts'])
+        self.assertNotIn('reference', self.probe('ok')['alerts'])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_reference_existing_alert_upgrade(self):
+        (self.base/'state.json').write_text(json.dumps({'alerts': {'reference':'legacy'}}))
+        self.probe('miss')
+        for _ in range(4):
+            self.probe('ok')
+        self.assertFalse(self.sent)
+        self.probe('ok')
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('✅', self.sent[0])
 
     def test_no_peers(self):
         self.snap['peers']=0

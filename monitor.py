@@ -60,6 +60,44 @@ def language():
     except (OSError,ValueError,KeyError):
         return 1
 
+
+def notify_reference(state, issues, unknown, now, lang):
+    """Keep raw probe results visible, but debounce external RPC messages only."""
+    alerts = state['alerts']
+    if 'reference' in unknown:
+        # A local outage cannot confirm either a failure or a recovery.
+        state.pop('reference_window', None)
+        return
+    history = state.get('reference_window') or {}
+    elapsed = now - history.get('at', -1000)
+    if elapsed == 0:
+        return
+    samples = history.get('samples', '') if 0 < elapsed <= 300 else ''
+    # A reachable peer reporting a fork or lag has a separate urgent alert.
+    if 'reference' in issues:
+        result = 'x'
+    elif 'fork' in issues or 'lag' in issues:
+        result = '?'
+    else:
+        result = '.'
+    samples = (samples + result)[-10:]
+    state['reference_window'] = dict(at=now, samples=samples)
+    if 'reference' in alerts:
+        if samples.endswith('.....'):
+            text = ['✅ Сверка с публичным RPC восстановлена. 5 успешных проверок подряд.',
+                    '✅ Public RPC comparison restored. 5 consecutive checks passed.',
+                    '✅ Abgleich mit dem öffentlichen RPC wieder möglich. 5 Prüfungen in Folge erfolgreich.'][lang]
+            if notify(text):
+                del alerts['reference']
+        return
+    failures = samples.count('x')
+    if result == 'x' and (samples.endswith('xxx') or (len(samples) == 10 and failures >= 5)):
+        text = [f'⚠️ Сверка с публичным RPC нестабильна. Не удалось сверить блоки в {failures} из {len(samples)} проверок.',
+                f'⚠️ Public RPC comparison unstable. {failures} of {len(samples)} block comparisons failed.',
+                f'⚠️ Abgleich mit dem öffentlichen RPC instabil. {failures} von {len(samples)} Vergleichen fehlgeschlagen.'][lang]
+        if notify(text):
+            alerts['reference'] = issues['reference']
+
 def main():
     statefile=base/'state.json'
     state=json.loads(statefile.read_text()) if statefile.exists() else {}
@@ -209,13 +247,18 @@ def main():
         alerts['da']=issues['da']
     from ui import alert_text, daily
     lang=language()
+    notify_reference(state, issues, unknown, now, lang)
     for key,msg in issues.items():
+        if key == 'reference':
+            continue
         detail=''
         if key in ('da_rate','da_server'):
             detail='\n'+da_http.summary(state['da_http'],lang)
         if alerts.get(key)!=msg and notify('⚠️ '+alert_text(key,lang)+detail):
             alerts[key]=msg
     for key in list(alerts):
+        if key == 'reference':
+            continue
         if key not in issues and key not in unknown and notify(alert_text(key,lang,recovered=True)):
             del alerts[key]
     state['telegram_configured']=cfg.exists()
@@ -228,6 +271,8 @@ def main():
     tmp.write_text(json.dumps(state,ensure_ascii=False,indent=2))
     os.replace(tmp,statefile)
     print('block',state.get('snapshot',{}).get('block'),'issues',sorted(issues))
+    if 'reference' in issues:
+        print('Reference probe:', snap.get('referenceFailure') or 'unknown')
 
 if __name__=='__main__':
     main()
