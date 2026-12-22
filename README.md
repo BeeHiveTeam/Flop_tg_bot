@@ -22,6 +22,7 @@ git clone https://github.com/BeeHiveTeam/Flop_tg_bot.git
 cd Flop_tg_bot
 npm ci --ignore-scripts
 python3 -m unittest -v
+node test_babe.cjs
 docker compose ls
 python3 config.py
 python3 history.py
@@ -50,6 +51,10 @@ Watch and history timers run every two minutes. Image checks use the public flop
 ```bash
 journalctl --user -u flop-tg-watch -u flop-tg-history -u flop-tg-bot -n 40
 ```
+
+The bot resolves BABE keys in epoch order using Session.KeyOwner at the finalized block. Only a subset of active validators may produce blocks in a session. The first run after upgrading rebuilds unverified rosters from the local archive and keeps indexed blocks and income. If a key cannot be resolved, the bot keeps the last complete report and retries on the next run.
+
+Use `/rotation` to see the current assignment and the next one when available. The one-hour proposal alert requires continuous observation while assigned.
 
 Block records from logs cover only periods observed by the bot. Missing secondary slots do not establish a validator fault. Balance classification uses events at blocks where free balance changes. Net-zero activity can be missed. Unclassified differences remain visible. Figures are for monitoring, not a complete transaction ledger. A quiet DA log does not prove successful reads.
 
