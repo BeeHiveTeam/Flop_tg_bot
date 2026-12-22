@@ -17,3 +17,5 @@
 !/events.cjs
 !/snapshot.cjs
 !/da_http.py
+!/babe.cjs
+!/test_babe.cjs

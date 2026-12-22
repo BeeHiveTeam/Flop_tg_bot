@@ -14,6 +14,7 @@ labels={
  'rewards':'💰 Награды|💰 Rewards|💰 Erträge',
  'stake':'💎 Делегации|💎 Delegations|💎 Delegationen',
  'vouchers':'🎟 Ваучеры|🎟 Vouchers|🎟 Gutscheine',
+ 'rotation':'🔁 Ротация BABE|🔁 BABE rotation|🔁 BABE-Rotation',
  'committee':'👥 Комитет|👥 Committee|👥 Ausschuss',
  'version':'🧩 Версии|🧩 Versions|🧩 Versionen',
  'disk':'💾 Диск|💾 Disk|💾 Speicher',
@@ -41,7 +42,8 @@ alerts={
  'da_upload':'DA пропустил проверку или отклонил загрузку|DA check skipped or upload refused|DA-Prüfung übersprungen oder Upload abgelehnt',
  'containers':'DA или nginx остановлен|DA or nginx stopped|DA oder nginx gestoppt',
  'docker':'Ошибка опроса Docker|Docker check failed|Docker-Prüfung fehlgeschlagen',
- 'blocks':'Час без предложений|No proposals for one hour|Eine Stunde ohne Vorschlag',
+ 'rotation':'Нет данных о назначении BABE|BABE assignment unknown|BABE-Zuweisung unbekannt',
+ 'blocks':'Час в BABE без предложений|No proposals in one assigned hour|Eine Stunde in BABE ohne Vorschlag',
  'canonical':'15 предложений подряд вне цепочки|15 consecutive proposals excluded|15 Vorschläge in Folge verworfen',
  'images':'Образы не определены|Images unknown|Images unbekannt',
  'version':'Сверьте версии · /version|Check versions · /version|Versionen prüfen · /version',
@@ -51,6 +53,10 @@ alerts={
  'history':'Статистика устарела или недоступна|Statistics stale or unavailable|Statistik veraltet oder fehlt'}
 
 def alert_text(key,lang,recovered=False):
+    if recovered and key=='blocks':
+        return ['✅ Предупреждение о предложениях снято. Назначения BABE — /rotation.',
+                '✅ Proposal alert cleared. BABE assignments — /rotation.',
+                '✅ Blockwarnung aufgehoben. BABE-Zuweisungen — /rotation.'][lang]
     if recovered and key=='da':
         return ['ℹ️ 30 мин без новых ошибок списка DA. Успех чтения не подтверждён.',
                 'ℹ️ No DA list errors for 30 min. Success unverified.',
@@ -103,6 +109,61 @@ def render(key,lang,state,stats=None):
                 add('Хеш|Hash|Hash',f"#{ref['common']} "+('✅' if ref['match'] else '❌'))
             bad=stale or s['sync'] or not s['peers'] or not ref or not ref['match'] or {'sync','reference','lag','fork'} & issues.keys()
             add('Синхронизация|Sync|Sync','⚠️' if bad else '✅')
+
+    if key in ('rotation','status','committee','validator','blocks','efficiency'):
+        rot=s.get('babe') or {}
+        cur=rot.get('current')
+        nxt=rot.get('next')
+        if stale or not cur or not cur['start']<=now<cur['start']+cur['duration']:
+            lines.append(tr('BABE · ожидание свежего снимка|BABE · waiting for fresh data|BABE · warte auf aktuelle Daten'))
+        else:
+            def assignment(item):
+                status=tr('✅ назначен|✅ assigned|✅ ausgewählt') if item['assigned'] else tr('вне ротации|not selected|nicht ausgewählt')
+                return f"#{item['session']} · {status} · "+tr('авторов|authors|Autoren')+f" {item['count']}"
+            lines.append('BABE · '+assignment(cur))
+            if nxt:
+                add('Далее|Next|Danach',assignment(nxt))
+            else:
+                lines.append(tr('Далее · состав неизвестен|Next · roster unknown|Danach · Besetzung unbekannt'))
+            boundary=cur['start']+cur['duration']
+            delta=max(0,boundary-int(now))
+            clock=time.strftime('%H:%M:%S MSK',time.gmtime(boundary+10800))
+            add('Смена сессии|Session change|Sitzungswechsel',f"{clock} · "+tr('через|in|in')+f" {delta//60:02d}:{delta%60:02d}")
+            if key=='rotation':
+                add('Всего валидаторов|Total validators|Validatoren insgesamt',s['validatorCount'])
+                if nxt and nxt['assigned']:
+                    add('Индекс в следующей сессии|Next author index|Nächster Autorenindex',nxt['index'])
+                if cur['assigned']:
+                    add('Индекс автора|Author index|Autorenindex',cur['index'])
+                lines.append(tr('Отсчёт на момент запроса. Обновить — /rotation.|Countdown at request time. Refresh with /rotation.|Restzeit bei Abruf. Aktualisieren mit /rotation.'))
+                lines.append(tr('Назначение не гарантирует блок.|Selection does not guarantee a block.|Die Auswahl garantiert keinen Block.'))
+
+    if key in ('rotation','efficiency') and stats and now-stats.get('end',0)<=600 and stats.get('sessions'):
+        rows=stats['sessions']
+        selected=[r for r in rows if r['assigned']]
+        add('Сессии с назначением за 24 ч|Assigned sessions in 24 h|Zugewiesene Sitzungen in 24 Std.',f'{len(selected)}/{len(rows)}')
+        eligible=sum(r['seconds'] for r in selected)
+        add('Время в BABE|Time selected|Zeit in BABE',f'{eligible//3600:02d}:{eligible%3600//60:02d} '+tr('ч:мин|h:min|Std:Min'))
+        if selected and eligible>0:
+            add('Блоков за час участия|Blocks per selected hour|Blöcke je aktiver Stunde',f"{sum(r['blocks'] for r in selected)*3600/eligible:.2f}")
+            if stats.get('secondary') is not None:
+                confirmed=sum(r['secondary'] for r in selected)
+                opportunities=confirmed+sum(r['empty'] for r in selected)
+                if opportunities:
+                    add('Вторичные слоты за 24 ч|Secondary slots over 24 h|Sekundäre Slots in 24 Std.',f'{confirmed}/{opportunities} ({confirmed/opportunities:.1%})')
+            lines.append(tr('Последние назначения · блоки · вторичные слоты|Recent assignments · blocks · secondary slots|Letzte Einsätze · Blöcke · sekundäre Slots'))
+            for row in reversed(selected[-5:]):
+                label='#'+str(row['session']) if row.get('session') is not None else date(row['start'])
+                partial='*' if row['seconds']<row['end']-row['start'] else ''
+                ratio='—'
+                n=row['secondary']+row['empty']
+                if stats.get('secondary') is not None and n:
+                    ratio=f"{row['secondary']}/{n} ({row['secondary']/n:.1%})"
+                lines.append(f"{label}{partial} · {row['blocks']} · {ratio}")
+            lines.append(tr('Без слотов с первичным блоком. * Часть сессии.|Excludes slots won by a primary block. * Partial session.|Slots mit primärem Block ausgenommen. * Teilsitzung.'))
+        add('Статистика на|Statistics as of|Statistik vom',date(stats['end']))
+    elif key=='rotation':
+        lines.append('⚠️ '+alert_text('history',lang))
     if key in ('status','errors','da'):
         for code in issues:
             if key!='da' or code in ('da','containers','da_upload','docker','sanctions','da_rate','da_server','da_no_http','da_logs','da_audit'):
@@ -162,7 +223,7 @@ def render(key,lang,state,stats=None):
         lines.append(tr('Проверки каждые 2 мин, релизы каждые 6 ч.|Checks every 2 min, releases every 6 h.|Prüfung alle 2 Min., Releases alle 6 Std.'))
         if (home/'daily.enabled').exists():
             lines.append(tr('Отчёт в 09:00 МСК|Report at 09:00 MSK|Bericht um 09:00 MSK'))
-        lines.append('/start · /version · /blocks · /rewards · /lang')
+        lines.append('/start · /version · /blocks · /rotation · /rewards · /lang')
     if key in ('blocks','stats','efficiency','rewards'):
         if not stats or now-stats['end']>600:
             lines.append('⚠️ '+alert_text('history',lang))
@@ -198,7 +259,7 @@ def render(key,lang,state,stats=None):
             if key=='stats':
                 add('Всего блоков|Network blocks|Netzwerkblöcke',stats['network'])
                 add('Медиана|Median|Median',stats['median'])
-                add('Место по блокам|Block rank|Blockrang',f"{stats['rank']} / {stats['operators']}")
+                add('Место по блокам|Block rank|Blockrang',f"{stats['rank']} / {stats['operators']}" if stats.get('rank') else "—")
         return '\n'.join(lines)
     if state.get('last_ok'):
         lines.append('🕒 '+date(state['last_ok']))

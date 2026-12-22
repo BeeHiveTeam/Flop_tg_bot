@@ -98,6 +98,36 @@ def notify_reference(state, issues, unknown, now, lang):
         if notify(text):
             alerts['reference'] = issues['reference']
 
+
+def check_authorship(state,snap,now,issues,unknown):
+    """Only count uninterrupted observed time in a confirmed BABE assignment."""
+    rotation=snap.get('babe') or {}
+    cur=rotation.get('current') or {}
+    valid=(cur.get('session')==snap.get('session') and type(cur.get('assigned')) is bool
+           and cur.get('start',0)<=now<cur.get('start',0)+cur.get('duration',0)
+           and -30<=now-snap.get('timestamp',0)<=180 and not snap.get('sync'))
+    if not valid:
+        state.pop('author_window',None)
+        unknown.add('blocks')
+        if snap.get('sync'):
+            unknown.add('rotation')
+        elif not cur or cur.get('session')!=snap.get('session'):
+            issues['rotation']='BABE unavailable'
+        else:
+            unknown.add('rotation')
+        return
+    if not cur['assigned'] or not snap.get('active') or snap.get('jailed'):
+        state.pop('author_window',None)
+        return
+    old=state.get('author_window') or {}
+    continued=(0<=now-old.get('checked',-1000)<=300 and
+               (old.get('start')==cur['start'] or old.get('end')==cur['start']))
+    since=old['since'] if continued else now
+    state['author_window']=dict(start=cur['start'],end=cur['start']+cur['duration'],
+                                since=since,checked=now)
+    if now-max(since,state.get('proposal_seen',0))>=3600:
+        issues['blocks']='BABE assigned without proposals for an hour'
+
 def main():
     statefile=base/'state.json'
     state=json.loads(statefile.read_text()) if statefile.exists() else {}
@@ -174,11 +204,15 @@ def main():
         state.setdefault('observing_since',min((p['seen'] for p in proposals.values()),default=now))
         if 'Pre-sealed block for proposal' in recent:
             state['proposal_seen']=now
-        if now-state.setdefault('proposal_seen',now)>3600:
-            issues['blocks']='за час не видно предложений блоков в журнале'
+        if 'rpc' in issues:
+            state.pop('author_window',None)
+            unknown.update(['blocks','rotation'])
+        else:
+            check_authorship(state,snap,now,issues,unknown)
     except Exception:
         issues['docker']='не удалось проверить контейнеры'
-        unknown.update(['da','da_upload','blocks','containers'])
+        unknown.update(['da','da_upload','blocks','containers','rotation'])
+        state.pop('author_window',None)
     if 'rpc' not in issues:
         proposals=state.get('proposals',{})
         try:

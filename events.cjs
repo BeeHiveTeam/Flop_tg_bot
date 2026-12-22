@@ -1,6 +1,7 @@
 const { ApiPromise, WsProvider } = require('@polkadot/api')
 const address = process.env.FLOP_VALIDATOR
 const fs = require('node:fs')
+const { epochRecord } = require('./babe.cjs')
 
 async function income(api, hash) {
   const events = await api.query.system.events.at(hash)
@@ -43,12 +44,7 @@ async function main() {
   try {
     const tasks = JSON.parse(fs.readFileSync(0,'utf8'))
     for (const hash of tasks.epochs) {
-      const at = await api.at(hash)
-      const epoch = await at.call.babeApi.currentEpoch()
-      const validators = await at.query.session.validators()
-      if (validators.length!==epoch.authorities.length) throw Error('Authority count mismatch')
-      console.log(JSON.stringify({start:epoch.startSlot.toNumber(),duration:epoch.duration.toNumber(),
-        seed:epoch.randomness.toHex(),roster:validators.map(v=>v.toString())}))
+      console.log(JSON.stringify(await epochRecord(api, hash)))
     }
     for (const hash of tasks.changes) {
       console.log(JSON.stringify({hash,amounts:await income(api,hash)}))

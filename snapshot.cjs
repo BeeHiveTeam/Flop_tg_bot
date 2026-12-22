@@ -5,7 +5,8 @@ async function snapshot(){
   try {
     if(api.genesisHash.toHex()!=='0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800') throw Error('Wrong network')
     const hash=await api.rpc.chain.getFinalizedHead()
-    const {query:q}=await api.at(hash)
+    const at=await api.at(hash)
+    const {query:q}=at
     const [head,health,version,validators,sponsored,minimum,stake,jailed,account,stamp,seat]=await Promise.all([
       api.rpc.chain.getHeader(hash),api.rpc.system.health(),api.rpc.system.version(),q.session.validators(),
       q.validators.sponsoredStakeByValidator(address), q.validators.minimumValidatorStake(),q.validators.validators(address),
@@ -25,6 +26,10 @@ async function snapshot(){
     } catch { daAudit=null }
     const committee=await q.aleph.currentCommittee()
     const session=await q.session.currentIndex()
+    let babe=null
+    try {
+      babe=await require('./babe.cjs').rotation(at,address,validators,session.toNumber(),stamp.toNumber()/1000)
+    } catch { /* Keep RPC health, stake and DA checks available. */ }
     const credits=await q.validators.inferenceFeeCredits(address)
     const vouchers=[]
     const campaign=(await q.campaign.campaign()).toJSON()
@@ -76,7 +81,7 @@ async function snapshot(){
       clearTimeout(timer)
       await remote.disconnect().catch(()=>{})
     }
-    console.log(JSON.stringify({reference,referenceFailure:reference ? null : referenceFailure,vouchers,daAudit,session:session.toNumber(),committeeSize:committee.length,
+    console.log(JSON.stringify({babe,reference,referenceFailure:reference ? null : referenceFailure,vouchers,daAudit,session:session.toNumber(),committeeSize:committee.length,
       member:committee.some(v=>v.eq(address)),validatorCount:validators.length,credits:credits.isSome?credits.unwrap().toString():'0',
       block:head.number.toNumber(),timestamp:stamp.toNumber()/1000,version:version.toString(),
       peers:health.peers.toNumber(),sync:health.isSyncing.isTrue,active:validators.some(v=>v.eq(address)),jailed:jailed.isSome,

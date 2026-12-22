@@ -67,28 +67,49 @@ from monitor import binary
 def enrich(db,port):
     db.execute('CREATE TABLE IF NOT EXISTS epochs(start INTEGER PRIMARY KEY,duration INTEGER,seed TEXT,roster TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS income(hash TEXT PRIMARY KEY,amounts TEXT)')
-    # The runtime uses 3600 one-second slots per epoch. Load a sample every
-    # half epoch on bootstrap, then only when the stored epoch ends.
+    # Backfill the old session-ordered cache once. A metadata row certifies that
+    # authors were resolved through BABE keys at that historical block.
+    db.execute('CREATE TABLE IF NOT EXISTS babe_sessions(start INTEGER PRIMARY KEY,session INTEGER NOT NULL)')
     first,last=db.execute('SELECT MIN(slot),MAX(slot) FROM blocks').fetchone()
-    until=db.execute('SELECT MAX(start+duration) FROM epochs').fetchone()[0] or first
+    cached=db.execute('SELECT start,duration FROM epochs JOIN babe_sessions USING(start) ORDER BY start').fetchall()
     epochs=[]
-    if until<=last:
-        for slot in [*range(until,last,1800),last]:
-            epochs.append(db.execute('SELECT hash FROM blocks WHERE slot>=? ORDER BY height LIMIT 1',(slot,)).fetchone()[0])
+    cursor=first
+    # Include the first actual block of each uncovered interval. Intervals may
+    # begin with empty slots. Skip repeated samples of the same finalized hash.
+    def uncovered(left,right):
+        if left>=right:
+            return
+        for slot in range(left,right,1800):
+            row=db.execute('SELECT hash FROM blocks WHERE slot>=? AND slot<? ORDER BY height LIMIT 1',(slot,right)).fetchone()
+            if row:
+                epochs.append(row[0])
+        row=db.execute('SELECT hash FROM blocks WHERE slot>=? AND slot<? ORDER BY height DESC LIMIT 1',(left,right)).fetchone()
+        if row:
+            epochs.append(row[0])
+    for start,length in cached:
+        uncovered(cursor,min(start,last+1))
+        cursor=max(cursor,start+length)
+    uncovered(cursor,last+1)
+    epochs=list(dict.fromkeys(epochs))
     changes=[r[0] for r in db.execute('''SELECT b.hash FROM blocks b JOIN blocks p ON p.height=b.height-1
               LEFT JOIN income i ON b.hash=i.hash WHERE b.balance!=p.balance AND i.hash IS NULL''')]
     if epochs or changes:
         out=subprocess.run([binary,str(ROOT/'events.cjs'),port],input=json.dumps(dict(epochs=epochs,changes=changes)),
                            text=True,stdout=subprocess.PIPE,check=True,timeout=120)
+        lines=out.stdout.splitlines()
+        if len(lines)!=len(epochs)+len(changes):
+            raise ValueError('Incomplete history response')
         with db:
-            for line in out.stdout.splitlines():
+            for line in lines:
                 row=json.loads(line)
                 if 'hash' in row:
                     db.execute('INSERT OR REPLACE INTO income VALUES(?,?)',(row['hash'],json.dumps(row['amounts'])))
                 else:
+                    db.execute('INSERT OR REPLACE INTO babe_sessions VALUES(?,?)',(row['start'],row['session']))
                     db.execute('INSERT OR REPLACE INTO epochs VALUES(?,?,?,?)',(row['start'],row['duration'],row['seed'],json.dumps(row['roster'])))
             db.execute('DELETE FROM income WHERE hash NOT IN (SELECT hash FROM blocks)')
             db.execute('DELETE FROM epochs WHERE start+duration<?',(first,))
+            db.execute('DELETE FROM babe_sessions WHERE start NOT IN (SELECT start FROM epochs)')
 
 def assigned(seed,slot,size):
     digest=hashlib.blake2b(seed+slot.to_bytes(8,'little'),digest_size=32).digest()
@@ -99,35 +120,55 @@ def report(db):
     before=db.execute('SELECT height,slot,balance FROM blocks WHERE slot<=? ORDER BY height DESC LIMIT 1',(end-86400,)).fetchone()
     if not before or before[1]<end-86580:
         raise ValueError('Insufficient archive coverage')
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='babe_sessions'").fetchone():
+        raise ValueError('Unverified BABE cache')
+    sessions=dict(db.execute('SELECT start,session FROM babe_sessions'))
     authors={}
+    periods={}
     slots={}
+    schedule={}
+    participants=set()
     for start,duration,seed,raw in db.execute('SELECT * FROM epochs ORDER BY start'):
+        if start>end or start+duration<=end-86399:
+            continue
+        if start not in sessions:
+            raise ValueError('Unverified BABE session')
         roster=json.loads(raw)
+        if not roster or len(roster)!=len(set(roster)):
+            raise ValueError('Invalid BABE roster')
+        participants.update(roster)
+        included=ADDRESS in roster
+        left,right=max(start,end-86399),min(end+1,start+duration)
+        period=dict(session=sessions[start],start=start,end=start+duration,assigned=included,
+                    seconds=right-left,authors=len(roster),blocks=0,secondary=0,primary=0,empty=0)
+        schedule[start]=period
         seed=bytes.fromhex(seed[2:])
-        for slot in range(max(start,end-86399),min(end+1,start+duration)):
+        for slot in range(left,right):
+            periods[slot]=start
             authors[slot]=roster
-            if roster[assigned(seed,slot,len(roster))]==ADDRESS:
+            if included and roster[assigned(seed,slot,len(roster))]==ADDRESS:
                 slots[slot]='empty'
-    if len(authors)!=86400:
+    if len(authors)!=86400 or sum(r['seconds'] for r in schedule.values())!=86400:
         raise ValueError('Missing BABE epoch')
     totals=collections.Counter()
-    counts=collections.Counter(dict.fromkeys(authors[end],0))
+    counts=collections.Counter(dict.fromkeys(participants,0))
     ours=[]
     valid=True
     seeds={start:bytes.fromhex(seed[2:]) for start,seed in db.execute('SELECT start,seed FROM epochs')}
-    epoch=max(k for k in seeds if k<=end-86399)
     rows=db.execute('''SELECT b.slot,b.kind,b.author,i.amounts FROM blocks b
                        LEFT JOIN income i ON b.hash=i.hash WHERE b.height>? ORDER BY b.height''',(before[0],))
     for slot,kind,index,raw in rows:
-        if slot in seeds or slot>=epoch+3600:
-            epoch=max(k for k in seeds if k<=slot)
+        epoch=periods[slot]
         roster=authors[slot]
+        if not 0<=index<len(roster):
+            raise ValueError('Unknown BABE author index')
         author=roster[index]
         if kind!=1 and assigned(seeds[epoch],slot,len(roster))!=index:
             valid=False
         counts[author]+=1
         if author==ADDRESS:
             ours.append(slot)
+            schedule[epoch]["blocks"]+=1
         if slot in slots:
             slots[slot]='primary' if kind==1 else 'secondary'
         if raw:
@@ -139,9 +180,12 @@ def report(db):
     delta=int(free)-int(before[2])
     totals['other']=delta-sum(totals[k] for k in ('fees','consensus','in','inference'))+totals['out']+totals['paid']
     totals['delta']=delta
+    for slot,outcome in slots.items():
+        schedule[periods[slot]][outcome]+=1
     import statistics
     return dict(head=head,end=end,start=before[1],balance=free,amounts={k:str(v) for k,v in totals.items()},
-                network=sum(counts.values()),median=statistics.median(counts.values()),rank=1+sum(v>len(ours) for v in counts.values()),
+                network=sum(counts.values()),median=statistics.median(counts.values()),rank=(1+sum(v>len(ours) for v in counts.values())) if ADDRESS in participants else None,
+                sessions=list(schedule.values()),
                 operators=len(counts),blocks={str(h):sum(t>end-h*3600 for t in ours) for h in (1,6,24)},
                 secondary=dict(collections.Counter(slots.values())) if valid else None)
 

@@ -46,17 +46,150 @@ class Checks(unittest.TestCase):
 
     def poll(self):
         self.snap['block']+=1
+        self.snap.setdefault('babe',dict(current=dict(start=self.now-60,duration=3600,session=self.snap['session'],assigned=False,count=32,index=None)))
         (self.base/'statistics.json').write_text(json.dumps({'end':self.now}))
         with patch('monitor.time.time',return_value=self.now),patch('builtins.print'):
             monitor.main()
         return json.loads((self.base/'state.json').read_text())
+
+
+    def test_rebuild_unverified_roster(self):
+        import history,sqlite3,subprocess
+        with sqlite3.connect(':memory:') as db:
+            db.executescript('''
+                CREATE TABLE blocks(height INTEGER PRIMARY KEY,hash TEXT,slot INTEGER,kind INTEGER,author INTEGER,balance TEXT);
+                INSERT INTO blocks VALUES(1,'a',1,1,0,'0'),(2,'b',3601,1,0,'0'),(3,'c',7201,1,0,'0');
+                CREATE TABLE epochs(start INTEGER PRIMARY KEY,duration INTEGER,seed TEXT,roster TEXT);
+                INSERT INTO epochs VALUES(0,3600,'0x00','["one"]'),(3600,3600,'0x00','["wrong"]'),(7200,3600,'0x00','["two"]');
+            ''')
+            db.executescript('''
+                CREATE TABLE babe_sessions(start INTEGER PRIMARY KEY,session INTEGER NOT NULL);
+                INSERT INTO babe_sessions VALUES(0,0),(7200,2);
+            ''')
+            row=dict(start=3600,duration=3600,session=1,seed='0x00',roster=['right'])
+            with patch('history.subprocess.run') as run:
+                run.side_effect=subprocess.CalledProcessError(1,'node')
+                with self.assertRaises(subprocess.CalledProcessError):
+                    history.enrich(db,'demo')
+                self.assertEqual(db.execute('SELECT count(*) FROM babe_sessions').fetchone()[0],2)
+                run.side_effect=None
+                run.return_value.stdout=''
+                with self.assertRaisesRegex(ValueError,'Incomplete'):
+                    history.enrich(db,'demo')
+                run.return_value.stdout=json.dumps(row)
+                history.enrich(db,'demo')
+                self.assertEqual(json.loads(run.call_args.kwargs['input'])['epochs'],['b'])
+                self.assertEqual(json.loads(db.execute('SELECT roster FROM epochs WHERE start=3600').fetchone()[0]),['right'])
+                run.reset_mock()
+                history.enrich(db,'demo')
+                run.assert_not_called()
+
+    def test_rotated_history(self):
+        import history,sqlite3
+        db=sqlite3.connect(':memory:')
+        db.executescript("""
+            CREATE TABLE blocks(height INTEGER PRIMARY KEY,hash TEXT,slot INTEGER,kind INTEGER,author INTEGER,balance TEXT);
+            INSERT INTO blocks VALUES(1,'a',0,1,0,'0'),(2,'b',100,1,1,'5'),(3,'c',86399,1,0,'5'),(4,'d',86400,1,0,'16');
+            CREATE TABLE epochs(start INTEGER PRIMARY KEY,duration INTEGER,seed TEXT,roster TEXT);
+            CREATE TABLE babe_sessions(start INTEGER PRIMARY KEY,session INTEGER NOT NULL);
+            CREATE TABLE income(hash TEXT PRIMARY KEY,amounts TEXT);
+            INSERT INTO income VALUES('b','{"deposit":"5"}'),('d','{"deposit":"11"}');
+        """)
+        for num,auth in enumerate([['other',history.ADDRESS],['other'],[history.ADDRESS]]):
+            start=[0,3600,86400][num]
+            db.execute('INSERT INTO epochs VALUES(?,?,?,?)',(start,[3600,82800,3600][num],'0x'+'00'*32,json.dumps(auth)))
+            db.execute('INSERT INTO babe_sessions VALUES(?,?)',(start,num))
+        stats=history.report(db)
+        self.assertEqual(stats['amounts']['other'],'0')
+        self.assertEqual(stats['amounts']['fees'],'16')
+        self.assertEqual(stats['blocks']['24'],2)
+        self.assertEqual(stats['operators'],2)
+        self.assertEqual([r['seconds'] for r in stats['sessions']],[3599,82800,1])
+        self.assertEqual([r['blocks'] for r in stats['sessions']],[1,0,1])
+        self.assertEqual(stats['sessions'][1]['empty'],0)
+        db.execute('UPDATE blocks SET author=1 WHERE height=3')
+        with self.assertRaisesRegex(ValueError,'Unknown BABE author'):
+            history.report(db)
+        db.execute('DELETE FROM babe_sessions WHERE start=3600')
+        with self.assertRaisesRegex(ValueError,'Unverified BABE'):
+            history.report(db)
+
+    def test_rotation_recovers_legacy_alert(self):
+        (self.base/'state.json').write_text(json.dumps({'alerts':{'blocks':'old'},'proposal_seen':self.now-4000}))
+        out=self.poll()
+        self.assertNotIn('blocks',out['issues'])
+        self.assertNotIn('blocks',out['alerts'])
+        self.assertEqual(len(self.sent),1)
+        self.poll()
+        self.assertEqual(len(self.sent),1)
+
+    def test_rotation_continuous_and_gap(self):
+        st={'proposal_seen':0}
+        def tick(t,assignment=True,seen=None):
+            if seen is not None:st['proposal_seen']=seen
+            issues,unknown={},set()
+            epoch=t//3600
+            cur=dict(session=epoch,start=epoch*3600,duration=3600,assigned=assignment)
+            s=dict(session=epoch,timestamp=t,active=True,jailed=False,babe=dict(current=cur))
+            monitor.check_authorship(st,s,t,issues,unknown)
+            return 'blocks' in issues
+        self.assertFalse(tick(3500,False))
+        for t in range(3600,7200,120):
+            self.assertFalse(tick(t))
+        self.assertTrue(tick(7200))
+        self.assertFalse(tick(7320,seen=7310))
+        self.assertFalse(tick(10900))
+        self.assertFalse(tick(11020))
+        self.assertFalse(tick(11140,False))
+        self.assertNotIn('author_window',st)
+
+    def test_rotation_unknown_preserves_alert(self):
+        self.snap['babe']=None
+        (self.base/'state.json').write_text(json.dumps({'alerts':{'blocks':'old'}}))
+        out=self.poll()
+        self.assertIn('rotation',out['issues'])
+        self.assertIn('blocks',out['alerts'])
+        self.assertNotIn('blocks',out['issues'])
+        self.assertNotIn('author_window',out)
+
+    def test_rotation_countdown_and_expiry(self):
+        cur=dict(session=455,start=self.now-30,duration=3600,assigned=False,count=32,index=None)
+        nxt=dict(session=456,start=self.now+3570,duration=3600,assigned=True,count=32,index=0)
+        self.snap['babe']=dict(current=cur,next=nxt)
+        out=self.poll()
+        for lang in range(3):
+            with patch('ui.time.time',return_value=self.now):
+                text=ui.render('rotation',lang,out)
+                self.assertIn('#455',text)
+                self.assertIn('#456',text)
+                self.assertIn('59:30',text)
+                self.assertIn('✅',text)
+                self.assertIn('59:30',ui.render('status',lang,out))
+            with patch('ui.time.time',return_value=self.now+3571):
+                text=ui.render('rotation',lang,out)
+                self.assertNotIn('59:30',text)
+                self.assertNotIn('#455',text)
+        self.snap['babe']['next']=None
+        with patch('ui.time.time',return_value=self.now):
+            self.assertIn('состав неизвестен',ui.render('rotation',0,self.poll()))
+
+    def test_unassigned_sessions_excluded_from_rate(self):
+        stats=dict(end=self.now,secondary={},sessions=[
+            dict(start=0,end=3600,session=71,assigned=True,seconds=3600,blocks=5,secondary=4,empty=1,primary=3),
+            dict(start=3600,end=7200,session=72,assigned=False,seconds=3600,blocks=0,secondary=0,empty=0,primary=0)])
+        with patch('ui.time.time',return_value=self.now):
+            text=ui.render('rotation',1,self.poll(),stats)
+            self.assertIn('5.00',text)
+            self.assertIn('4/5 (80.0%)',text)
+            self.assertNotIn('#72 ·',text)
+            self.assertIn('1/2',text)
 
     def test_all_buttons_and_languages(self):
         state=self.poll()
         stats=sample_report()
         for lang in range(3):
             keys=[b for row in ui.keyboard(lang)['inline_keyboard'] for b in row]
-            self.assertEqual(len(keys),17)
+            self.assertEqual(len(keys),18)
             for button in keys:
                 key=button['callback_data']
                 update={'callback_query':{'from':{'id':5},'message':{'chat':{'id':5}},'data':key}}
@@ -333,6 +466,8 @@ def sample_report(check=None):
         ''')
         db.execute('INSERT INTO income VALUES(?,?)',('b',json.dumps({'deposit':'11'})))
         db.executemany('INSERT INTO epochs VALUES(?,?,?,?)',[(i,3600,'0x'+'00'*32,json.dumps([config.ADDRESS])) for i in range(0,86401,3600)])
+        db.execute('CREATE TABLE babe_sessions(start INTEGER PRIMARY KEY,session INTEGER NOT NULL)')
+        db.execute('INSERT INTO babe_sessions SELECT start,start/3600 FROM epochs')
         db.commit()
         self=check
         stats=history.report(db)
@@ -350,6 +485,9 @@ def sample_report(check=None):
         self.assertEqual(test['amounts']['out'],'5')
         self.assertEqual(test['amounts']['paid'],'2')
         self.assertEqual(history.report(db),stats)
+        db.execute('DROP TABLE babe_sessions')
+        with self.assertRaisesRegex(ValueError,'Unverified BABE cache'):
+            history.report(db)
 
 if __name__=='__main__':
     unittest.main()
