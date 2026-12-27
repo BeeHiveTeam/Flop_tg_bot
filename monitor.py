@@ -1,3 +1,4 @@
+import issue_watch
 import da_http
 from versions import latest, recommended
 import json, os, re, subprocess, time, urllib.parse, urllib.request
@@ -43,15 +44,6 @@ def evaluate(s,now):
     if not s['qualified']:
         issues['fees']='нет допуска к комиссиям inference'
     return issues
-
-def check_releases():
-    issue=request('https://api.github.com/repos/flop-labs/network/issues/2399')
-    comments=request(issue['comments_url']+'?per_page=100')
-    if any(c['user']['login']=='sv' and c['updated_at']>'2026-12-07T17:21:05Z' for c in comments):
-        return 'новое сообщение sv об ошибке DA в GitHub #2399'
-    if issue['state']=='closed':
-        return 'проверьте новый комплект FLOP или закрытие #2399 на GitHub'
-    return ''
 
 def language():
     try:
@@ -251,15 +243,19 @@ def main():
     except Exception:
         unknown.add('version')
         issues['images']='не удалось прочитать версии Docker'
+    try:
+        issue_watch.refresh(state, request, now)
+    except Exception:
+        unknown.add('release')
+        issues['github']='проверка обсуждения FLOP недоступна'
     if now-state.get('release_check',0)>=21600 or state.get('watch_revision')!=4:
         try:
             state['bundle']=latest()
             state['latest']=recommended(state['bundle'])
-            state['release']=check_releases()
             state['release_check']=now
             state['watch_revision']=4
         except Exception:
-            unknown.update(['release','version'])
+            unknown.add('version')
             issues['github']='проверка выпусков FLOP недоступна'
     if 'github' not in issues and 'images' not in issues and 'latest' in state:
         mismatches=[name for name,ref in state['latest'].items() if state['installed'].get(name)!=ref]
@@ -301,6 +297,7 @@ def main():
     if (cfg.parent/'daily.enabled').exists() and state.get('daily')!=day and moscow.tm_hour==9 and not {'history','rpc'} & issues.keys():
         if notify(daily(state,stats,lang)):
             state['daily']=day
+    issue_watch.deliver(state, notify, lang)
     tmp=statefile.with_suffix('.tmp')
     tmp.write_text(json.dumps(state,ensure_ascii=False,indent=2))
     os.replace(tmp,statefile)

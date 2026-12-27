@@ -1,3 +1,4 @@
+import issue_watch
 import json
 import tempfile
 import unittest
@@ -29,7 +30,7 @@ class Checks(unittest.TestCase):
                        block=101,version='test',sync=False,peers=10,reference=dict(height=101,common=101,match=True),
                        daAudit=dict(issued="0",passed="0",missed="0",enacted="0",score="0",bytes="1",sanctions=0,blacklisted=False),committeeSize=100,member=False,vouchers=[],validatorCount=241)
         for k,v in dict(base=self.base,cfg=self.base/'telegram.json',run=self.fake,notify=lambda x:self.sent.append(x) is None,
-                        latest=lambda:self.images,check_releases=lambda:'').items():
+                        latest=lambda:self.images,request=lambda url:{'state':'open','comments':0}).items():
             ctx=patch.object(monitor,k,v)
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -408,6 +409,95 @@ class Checks(unittest.TestCase):
         result=self.poll()
         self.assertNotIn('da_http',result)
         self.assertFalse(result['alerts'])
+
+    def issue_api(self, total, replies, closed=False):
+        def fetch(url):
+            if url == issue_watch.API:
+                return {'comments':total, 'state':'closed' if closed else 'open'}
+            page=int(url.split('&page=')[1])
+            self.assertEqual(url, f'{issue_watch.API}/comments?per_page=100&page={page}')
+            return [dict(id=i, body='same', user={'login':'sv' if i in replies else 'other'},
+                         created_at='2026-12-08T00:00:00Z',updated_at='2026-12-08T00:00:00Z')
+                    for i in range(100*(page-1)+1,min(total,100*page)+1)]
+        return fetch
+
+    def test_legacy_alert_and_multiple_identical_replies(self):
+        legacy=issue_watch.LEGACY
+        (self.base/'state.json').write_text(json.dumps({
+            'release':legacy,'release_check':self.now-10,'alerts':{'release':legacy}}))
+        with patch('monitor.request',side_effect=self.issue_api(201,{84,101,201})) as calls:
+            first=self.poll()
+            self.assertEqual(calls.call_count,4)
+            self.assertEqual(first['issue_2399_baseline'],84)
+            self.assertEqual(first['last_delivered_sv_comment_id'],101)
+            self.assertEqual(first['pending_sv_comments'],[201])
+            self.assertNotIn('release',first['alerts'])
+            self.assertEqual(self.poll()['last_delivered_sv_comment_id'],201)
+            self.assertEqual(self.poll()['pending_sv_comments'],[])
+            self.assertEqual(calls.call_count,4)
+            self.now+=21600
+            self.assertEqual(self.poll()['pending_sv_comments'],[])
+        self.assertEqual([s.split('#issuecomment-')[-1] for s in self.sent if '#issuecomment-' in s],['101','201'])
+
+    def test_issue_telegram_retry_before_next_refresh(self):
+        with patch('monitor.request',side_effect=self.issue_api(102,{4,102})):
+            with patch('monitor.notify',return_value=False):
+                failed=self.poll()
+        self.assertNotIn('last_delivered_sv_comment_id',failed)
+        self.assertEqual(failed['pending_sv_comments'],[102])
+        with patch('monitor.request',side_effect=AssertionError):
+            saved=self.poll()
+        self.assertEqual(saved['last_delivered_sv_comment_id'],102)
+        self.assertEqual(saved['pending_sv_comments'],[])
+        self.assertTrue(self.sent[-1].endswith('#issuecomment-102'))
+
+    def test_issue_incomplete_or_duplicate_page_keeps_cursor(self):
+        state={'alerts':{},'issue_2399_baseline':0,'last_delivered_sv_comment_id':56,
+               'pending_sv_comments':[57,58],'issue_2399_checked':1}
+        fetch=self.issue_api(101,{56,57,58,99,101})
+        for last in ([],[{'id':99,'user':None}],None):
+            with self.assertRaises(ValueError):
+                issue_watch.refresh(state,lambda u:last if u.endswith('page=2') else fetch(u),self.now)
+            self.assertEqual(state['issue_2399_checked'],1)
+            self.assertEqual(state['pending_sv_comments'],[57,58])
+            self.assertEqual(state['last_delivered_sv_comment_id'],56)
+
+    def test_issue_closed_independently_and_reopened(self):
+        with patch('monitor.request',side_effect=self.issue_api(100,{100},closed=True)):
+            state=self.poll()
+        self.assertEqual(state['alerts']['release'],issue_watch.CLOSED)
+        self.assertEqual(state['last_delivered_sv_comment_id'],100)
+        self.now+=21600
+        with patch('monitor.request',side_effect=self.issue_api(101,{100})):
+            state=self.poll()
+        self.assertNotIn('release',state['alerts'])
+        self.assertEqual(len([s for s in self.sent if '#issuecomment-' in s]),1)
+
+    def test_issue_migration_does_not_replay_old_messages(self):
+        old=issue_watch.LEGACY
+        state={'alerts':{'release':old},'release_check':self.now}
+        issue_watch.refresh(state,self.issue_api(104,{1,84}),self.now)
+        self.assertNotIn('last_delivered_sv_comment_id',state)
+        self.assertEqual(state['pending_sv_comments'],[])
+        self.assertEqual(state['issue_2399_baseline'],84)
+        issue_watch.refresh(state,self.issue_api(105,{1,84,105}),self.now+21600)
+        self.assertEqual(state['pending_sv_comments'],[105])
+
+    def test_issue_alert_survives_release_fetch_failure(self):
+        with patch('monitor.request',side_effect=self.issue_api(101,{101})),patch('monitor.latest',side_effect=TimeoutError):
+            state=self.poll()
+        self.assertIn('github',state['issues'])
+        self.assertEqual(state['last_delivered_sv_comment_id'],101)
+
+    def test_issue_retries_after_api_failure(self):
+        with patch('monitor.request',side_effect=TimeoutError):
+            state=self.poll()
+        self.assertNotIn('issue_2399_checked',state)
+        self.assertIn('github',state['issues'])
+        with patch('monitor.request',side_effect=self.issue_api(102,{101})):
+            state=self.poll()
+        self.assertEqual(state['last_delivered_sv_comment_id'],101)
+        self.assertNotIn('github',state['issues'])
 
     def test_release(self):
         self.assertEqual(versions.recommended({'node':'x:v0.1.673@sha256:x'})['node'],versions.APPROVED_NODE)
