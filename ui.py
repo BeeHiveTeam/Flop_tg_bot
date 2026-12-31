@@ -46,6 +46,7 @@ alerts={
  'blocks':'Час в BABE без предложений|No proposals in one assigned hour|Eine Stunde in BABE ohne Vorschlag',
  'canonical':'15 предложений подряд вне цепочки|15 consecutive proposals excluded|15 Vorschläge in Folge verworfen',
  'images':'Образы не определены|Images unknown|Images unbekannt',
+ 'active_docs':'Не удалось сверить требования FLOP для действующих валидаторов|Cannot check active validator requirements|Vorgaben für aktive Validatoren nicht abrufbar',
  'version':'Сверьте версии · /version|Check versions · /version|Versionen prüfen · /version',
  'github':'GitHub недоступен|GitHub unavailable|GitHub nicht erreichbar',
  'release':'Обновление обсуждения DA · https://github.com/flop-labs/network/issues/2399|DA update · https://github.com/flop-labs/network/issues/2399|DA-Update · https://github.com/flop-labs/network/issues/2399',
@@ -189,7 +190,7 @@ def render(key,lang,state,stats=None):
                 add('Штрафы DA по сети|Network DA slashes|DA-Strafen im Netz',audit['enacted'])
                 add('записей о штрафах|slash records|Strafeinträge',audit['sanctions'])
                 add('Чёрный список / Jail|Blacklist / jail|Sperrliste / Jail',' / '.join(tr('Да|Yes|Ja') if b else tr('Нет|No|Nein') for b in (audit['blacklisted'],s['jailed'])))
-                add('Назначено DA|Assigned DA|DA-Zuweisung',f"{int(audit['bytes'])/1e9:.2f} GB")
+                add('Назначено DA|Assigned DA|DA-Zuweisung',f"{int(audit['bytes'])/1e9:.2f} GB" if audit.get("bytes") is not None else "—")
                 add('Performance Score|Performance score|Leistungswert',audit['score'])
     elif key=='stake' and s:
         for field,label in [('stake','Стейк|Stake|Stake'),('sponsored','Спонсорский|Sponsored|Gesponsert'),('minimum','Минимум|Minimum|Minimum')]:
@@ -205,14 +206,25 @@ def render(key,lang,state,stats=None):
         if not s['vouchers']:
             lines.append('—')
     elif key=='version':
-        lines.append(tr('Установлено / рекомендовано|Installed / recommended|Installiert / empfohlen'))
-        for name,title in [('node','Validator'),('daValidator','DA')]:
-            local=state.get('installed',{}).get(name)
-            release=state.get('latest',{}).get(name)
-            fresh=now-state.get('installed_at',0)<300 and now-state.get('release_check',0)<22000 and 'github' not in issues
-            icon=('✅' if local==release else '⚠️') if fresh and local and release else '❔'
-            lines.append(f'{icon} {title} · {tag(local)} / {tag(release)}')
+        lines.append(tr('Установлено / требуется|Installed / required|Installiert / erforderlich'))
+        installed=state.get('installed',{})
+        local=installed.get('node')
+        required=state.get('latest',{}).get('node')
+        fresh=(now-state.get('installed_at',0)<300 and 'images' not in issues
+               and now-state.get('active_checked',0)<4200 and not state.get('active_failed'))
+        icon=('✅' if local==required else '⚠️') if fresh and local and required else '❔'
+        lines.append(f'{icon} Validator · {tag(local)} / {tag(required)}')
+        lines.append('DA · '+tag(installed.get('daValidator')))
+        if state.get('active_checked'):
+            lines.append('FLOP docs · '+date(state['active_checked']))
+        if state.get('active_failed'):
+            lines.append('⚠️ '+tr(alerts['active_docs']))
         lines.append('RPC · '+s.get('version','?'))
+        if 'rpc_capacity_errors' in state and 'docker' not in issues:
+            add('Ошибки размера ответа RPC за 4 мин|RPC response size errors in 4 min|RPC-Antwortgrößenfehler in 4 Min.',state['rpc_capacity_errors'])
+        if state.get('bundle'):
+            lines.append(tr('Только новые установки|New installations only|Nur Neuinstallationen')+
+                         ' · Validator '+tag(state['bundle'].get('node'))+' / DA '+tag(state['bundle'].get('daValidator')))
         if state.get('release_check'):
             lines.append('GitHub · '+date(state['release_check']))
     elif key=='disk':

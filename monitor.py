@@ -1,6 +1,6 @@
 import issue_watch
 import da_http
-from versions import latest, recommended
+from versions import latest, recommended, active_image, number as image_version
 import json, os, re, subprocess, time, urllib.parse, urllib.request
 
 from config import ROOT, base, cfg, project, binary, name, minimum
@@ -189,6 +189,8 @@ def main():
         if 'upload refused' in logs or 'pass skipped' in logs:
             issues['da_upload']='пропуск проверок DA или отказ загрузки за 15 мин'
         recent=run('docker','logs','--since','4m',node)
+        state['rpc_capacity_errors']=sum('Error serializing response' in row and
+                                         'Memory capacity exceeded' in row for row in recent.splitlines())
         state['bans']=len(re.findall(r'(?i)\b(banning|banned)\b',recent))
         proposals=state.setdefault('proposals',{})
         for number,digest in re.findall(r'Pre-sealed block for proposal at (\d+)\. Hash now (0x[a-f0-9]{64})',recent):
@@ -248,20 +250,33 @@ def main():
     except Exception:
         unknown.add('release')
         issues['github']='проверка обсуждения FLOP недоступна'
-    if now-state.get('release_check',0)>=21600 or state.get('watch_revision')!=4:
+    if now-state.get('release_check',0)>=21600 or state.get('watch_revision')!=5:
         try:
             state['bundle']=latest()
-            state['latest']=recommended(state['bundle'])
             state['release_check']=now
-            state['watch_revision']=4
+            state['watch_revision']=5
         except Exception:
-            unknown.add('version')
             issues['github']='проверка выпусков FLOP недоступна'
-    if 'github' not in issues and 'images' not in issues and 'latest' in state:
-        mismatches=[name for name,ref in state['latest'].items() if state['installed'].get(name)!=ref]
-        if mismatches:
-            issues['version']='Проверьте версию FLOP: '+', '.join(mismatches)+' · /version'
-    else:
+    if now-state.get('active_checked',-3600)>=3600 and now-state.get('active_attempt',-600)>=600:
+        state['active_attempt']=now
+        try:
+            current=active_image()
+            previous=recommended(active=state.get('active_image'))['node']
+            if image_version(current)<=image_version(previous) and current!=previous:
+                raise ValueError('Unexpected downgrade or replacement')
+            state.update(active_image=current,active_checked=now)
+            state.pop('active_failed',None)
+        except Exception:
+            state['active_failed']=True
+    if state.get('active_failed'):
+        issues['active_docs']='active_docs'
+    state['latest']=recommended(active=state.get('active_image'))
+    target=state['latest']['node']
+    if 'images' in issues:
+        unknown.add('version')
+    elif state['installed']['node']!=target:
+        issues['version']=target
+    elif state.get('active_failed') or 'active_checked' not in state:
         unknown.add('version')
     if state.get('release'):
         issues['release']=state['release']
@@ -282,6 +297,9 @@ def main():
         if key == 'reference':
             continue
         detail=''
+        if key=='version':
+            from ui import tag
+            detail=f"\nValidator · {tag(state['installed']['node'])} / {tag(target)}"
         if key in ('da_rate','da_server'):
             detail='\n'+da_http.summary(state['da_http'],lang)
         if alerts.get(key)!=msg and notify('⚠️ '+alert_text(key,lang)+detail):

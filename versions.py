@@ -28,14 +28,44 @@ def latest():
         result[key]=ref
     return result
 
-# Active-seat upgrade published separately from the installer by sv:
-# https://github.com/flop-labs/network/issues/2826#issuecomment-7665429664
-APPROVED_NODE='ghcr.io/flop-labs/flop-core/node-testnet:v0.1.713@sha256:cc97df2023ae4b340bbbe02a1fd99e0153e509edeae7ab6f51a7b661c3c82b18'
 
-def recommended(bundle):
-    def number(ref):
-        return tuple(map(int,ref.split(':v')[1].split('@')[0].split('.')))
-    refs=bundle.copy()
-    if number(bundle['node'])<number(APPROVED_NODE):
-        refs['node']=APPROVED_NODE
-    return refs
+# https://docs.flop.network/testnet-validator-prep/#upgrade
+DOCS = 'https://docs.flop.network/testnet-validator-prep/'
+APPROVED_NODE = 'ghcr.io/flop-labs/flop-core/node-testnet:v0.1.925@sha256:55900c6b3d71320accf6abd0867783e4b4cb436da4fc8683ae0e636efa5dd944'
+NODE = re.compile(r'ghcr\.io/flop-labs/flop-core/node-testnet:v(\d+\.\d+\.\d+)@sha256:[0-9a-f]{64}')
+
+
+def number(ref):
+    match = NODE.fullmatch(ref)
+    if not match:
+        raise ValueError('Unexpected validator image')
+    return tuple(map(int, match[1].split('.')))
+
+
+def parse_active(html):
+    sections = re.split(r"""<h2\b[^>]*\bid=["']upgrade["'][^>]*>""", html, flags=re.I)
+    if len(sections) != 2:
+        raise ValueError('Missing or ambiguous upgrade section')
+    section = re.split(r'<h[12]\b', sections[1], maxsplit=1, flags=re.I)[0]
+    text = ' '.join(re.sub('<[^>]+>', ' ', section).split())
+    refs = re.findall(r'\bnew=([^\s]+)', text)
+    if len(refs) != 1 or not NODE.fullmatch(refs[0]):
+        raise ValueError('Unclear active validator reference')
+    version = NODE.fullmatch(refs[0])[1]
+    if not re.search(r'Every active Testnet validator must run node v'+re.escape(version)+r'(?=\s|\.(?:\s|$)|$)', text):
+        raise ValueError('Unconfirmed active validator release')
+    return refs[0]
+
+
+def active_image():
+    request = urllib.request.Request(DOCS,headers={'User-Agent':'FLOP-VersionMonitor/1.0'})
+    with urllib.request.urlopen(request,timeout=9) as response:
+        body = response.read(500001)
+        if response.url != DOCS or len(body)>500000:
+            raise ValueError('Unexpected operator page')
+        return parse_active(body.decode())
+
+
+def recommended(active=None):
+    # The new-install manifest does not authorize upgrades of existing DA services.
+    return {'node':active or APPROVED_NODE}

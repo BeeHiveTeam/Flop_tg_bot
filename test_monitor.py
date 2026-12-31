@@ -24,13 +24,14 @@ class Checks(unittest.TestCase):
         (self.base/'http.enabled').touch()
         self.down=False
         self.rpc_failure=False
-        self.images=versions.recommended({'node':versions.APPROVED_NODE,'daValidator':'demo:v1'})
+        self.images=dict(node=versions.APPROVED_NODE,daValidator='demo:v1')
+        self.node_logs=''
         self.snap=dict(active=True,jailed=False,qualified=True,stake=str(1320000*10**18),
                        minimum=str(1200000*10**18),sponsored=str(1320000*10**18),session=455,
                        block=101,version='test',sync=False,peers=10,reference=dict(height=101,common=101,match=True),
                        daAudit=dict(issued="0",passed="0",missed="0",enacted="0",score="0",bytes="1",sanctions=0,blacklisted=False),committeeSize=100,member=False,vouchers=[],validatorCount=241)
         for k,v in dict(base=self.base,cfg=self.base/'telegram.json',run=self.fake,notify=lambda x:self.sent.append(x) is None,
-                        latest=lambda:self.images,request=lambda url:{'state':'open','comments':0}).items():
+                        active_image=lambda:versions.APPROVED_NODE,latest=lambda:self.images,request=lambda url:{'state':'open','comments':0}).items():
             ctx=patch.object(monitor,k,v)
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -40,7 +41,7 @@ class Checks(unittest.TestCase):
             if self.rpc_failure: raise TimeoutError
             return json.dumps(dict(self.snap,timestamp=self.now))
         if args[1]=='port': return '127.0.0.1:12345'
-        if args[1]=='logs': return self.logs if args[-1]==monitor.da else self.http if args[-1].endswith('ingress-1') else ''
+        if args[1]=='logs': return self.logs if args[-1]==monitor.da else self.http if args[-1].endswith('ingress-1') else self.node_logs
         if 'StartedAt' in args[3]: return '2026-12-12T00:00:00Z'
         if 'Running' in args[3]: return 'false true' if self.down else 'true true'
         return '\n'.join(self.images.values())
@@ -499,11 +500,62 @@ class Checks(unittest.TestCase):
         self.assertEqual(state['last_delivered_sv_comment_id'],101)
         self.assertNotIn('github',state['issues'])
 
-    def test_release(self):
-        self.assertEqual(versions.recommended({'node':'x:v0.1.673@sha256:x'})['node'],versions.APPROVED_NODE)
-        newer={'node':'x:v0.1.714@sha256:x'}
-        self.assertEqual(versions.recommended(newer),newer)
-        self.assertNotIn('version',self.poll()['issues'])
+    def test_old_bundle_and_new_da_do_not_override_active_node(self):
+        bundle={'node':versions.APPROVED_NODE.replace('925','790'),'daValidator':'demo:v2'}
+        with patch('monitor.latest',return_value=bundle):
+            state=self.poll()
+        self.assertNotIn('version',state['issues'])
+        self.assertEqual(state['latest'],{'node':versions.APPROVED_NODE})
+        self.assertEqual(state['bundle'],bundle)
+
+    def test_active_update_once_and_recovery(self):
+        new=versions.APPROVED_NODE.replace('925','999')
+        with patch('monitor.active_image',return_value=new):
+            state=self.poll()
+        self.assertIn('version',state['alerts'])
+        self.poll()
+        self.assertEqual(sum('v0.1.999' in msg for msg in self.sent),1)
+        self.images['node']=new
+        self.assertNotIn('version',self.poll()['alerts'])
+
+    def test_active_docs_fail_closed(self):
+        self.images['node']=versions.APPROVED_NODE.replace('925','790')
+        with patch('monitor.latest',side_effect=TimeoutError):
+            state=self.poll()
+        self.assertIn('version',state['alerts'])
+        self.assertIn('github',state['issues'])
+        self.images['node']=versions.APPROVED_NODE
+        for response in (self.images['node'].replace('925','790'),self.images['node'][:-1]+'1','bad'):
+            self.now+=3700
+            with patch('monitor.active_image',return_value=response):
+                state=self.poll()
+            self.assertIn('active_docs',state['issues'])
+            self.assertIn('version',state['alerts'])
+            self.assertEqual(state['latest']['node'],versions.APPROVED_NODE)
+        self.now+=610
+        self.assertNotIn('version',self.poll()['alerts'])
+
+    def test_active_parser(self):
+        ref=versions.APPROVED_NODE
+        html='<h2 id="upgrade">7. Upgrade</h2>Every active Testnet validator must run node <code>v0.1.925</code>.<pre>new='+ref+'</pre>'
+        self.assertEqual(versions.parse_active(html),ref)
+        for bad in (html.replace('925','926',1),html.replace('sha256:', 'sha256:f'),html.replace('ghcr.io','example.org'),html+' new='+ref,html.replace('upgrade','install'),html+html):
+            with self.assertRaises(ValueError):
+                versions.parse_active(bad)
+
+    def test_missing_da_load_preserves_sanctions(self):
+        self.snap['daAudit'].update(issued='5',passed='3',missed='2',bytes=None,sanctions=1)
+        self.node_logs='Error serializing response: Error("Memory capacity exceeded")\nother error'
+        state=self.poll()
+        self.assertIn('sanctions',state['issues'])
+        self.assertNotIn('da_audit',state['issues'])
+        self.assertEqual(state['rpc_capacity_errors'],1)
+        with patch('ui.time.time',return_value=self.now):
+            for lang in range(3):
+                text=ui.render('da',lang,state)
+                self.assertIn('5 / 3 / 2',text)
+                self.assertNotIn('0.00 GB',text)
+                self.assertIn('✅ Validator',ui.render('version',lang,state))
 
     def test_telegram_retry(self):
         self.down=True

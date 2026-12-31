@@ -18,11 +18,14 @@ async function snapshot(){
       const d=q.daRegistry
       const [issued,passed,missed,enacted,history,blacklist,load]=await Promise.all([
         d.totalAuditsIssued(),d.totalAuditsPassed(),d.totalAuditsMissed(),d.totalAuditSlashesEnacted(),
-        q.validators.slashingHistory(address),q.validators.blacklist(address),d.providerLoad(address)
+        q.validators.slashingHistory(address),q.validators.blacklist(address),
+        // providerLoad is optional. Its absence must not hide sanctions.
+        typeof d.providerLoad==='function'
+          ? Promise.resolve().then(()=>d.providerLoad(address)).catch(()=>null) : null
       ])
       daAudit={issued:issued.toString(),passed:passed.toString(),missed:missed.toString(),
         enacted:enacted.toString(),sanctions:history.length,blacklisted:blacklist.isSome,
-        bytes:load.toString(),score:info?.performanceScore?.toString()??'—'}
+        bytes:load?.toString()??null,score:info?.performanceScore?.toString()??'—'}
     } catch { daAudit=null }
     const committee=await q.aleph.currentCommittee()
     const session=await q.session.currentIndex()
